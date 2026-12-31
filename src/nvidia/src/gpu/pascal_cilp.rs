@@ -1,9 +1,8 @@
-//! Compute instruction-level preemption (CILP) for the Tesla P100 (GP100) signed Pascal runtime,
-//! behind the opt-in module parameter `gp100_cilp` (default 0 = off).
+//! Compute instruction-level preemption (CILP) for the Tesla P100 (GP100).
 //!
-//! Pure helper library only: no hardware accesses, no callers, and the module parameter itself
-//! lands with the kernel hooks. It is the shared vocabulary for the channel mode request, the
-//! per-TSG MAIN image setup and teardown notes, and the FECS `CTXSW_INTR1` clear.
+//! These pure helpers cover the channel mode request, per-TSG MAIN image
+//! setup and teardown counters, and FECS `CTXSW_INTR1` acknowledgement.
+//! The Windows miniport does not enable CILP or change preemption policy.
 //!
 //! What the public sources say a Pascal kernel driver does for CILP of a compute context (nvgpu
 //! for gp10b, <https://github.com/OE4T/linux-nvgpu>, branch `patches-rel-36`):
@@ -138,6 +137,42 @@ pub const fn cilp_allowed(param: u32, is_gp100: bool, pascal_graphics: bool) -> 
     param != 0 && is_gp100 && pascal_graphics
 }
 
+/// Prepare the CPU copy of a GP100 MAIN image before it is published
+/// to a new channel group. Validate the mode and the entire header first:
+/// a rejected request must leave even the first word untouched. The caller
+/// still owns device writeback and verification.
+#[must_use]
+pub fn prepare_cloned_main(
+    image: &mut [u8],
+    requested: u32,
+    allowed: bool,
+) -> Option<ComputePreemptMode> {
+    use crate::gpu::gr_golden::gp100::CLONED_CONTEXT_HEADER;
+    use crate::le::idx::put_u32;
+
+    let mode = requested_compute_mode(requested, allowed)?;
+    let last = CLONED_CONTEXT_HEADER
+        .iter()
+        .map(|&(offset, _)| offset)
+        .chain(MAIN_SAVE_OP_COUNTERS)
+        .max()?;
+    let header = image.get_mut(..last as usize + 4)?;
+    for (offset, default) in CLONED_CONTEXT_HEADER {
+        // Resolve the template's CTA default here so there is only one
+        // write to the compute option, even for WFI or CILP.
+        let value = if offset == MAIN_COMPUTE_PREEMPTION_OPTIONS {
+            mode as u32
+        } else {
+            default
+        };
+        put_u32(header, offset as usize, value);
+    }
+    for offset in MAIN_SAVE_OP_COUNTERS {
+        put_u32(header, offset as usize, 0);
+    }
+    Some(mode)
+}
+
 /// The two teardown note values: `(cilp << 16 | cta, mode << 16 | wfi)`, each field saturated to
 /// 16 bits. `None` for a counter that could not be read gives 0xffff.
 pub fn teardown_note_values(
@@ -188,6 +223,47 @@ pub const fn gr_bits_after_intr1(gr_intr: u32, host_status: u32) -> u32 {
 mod tests {
     use super::*;
     use ComputePreemptMode::{Cilp, Cta, Wfi};
+
+    #[test]
+    fn clone_initializes_only_header_and_save_counters() {
+        use crate::gpu::gr_golden::gp100::CLONED_CONTEXT_HEADER;
+        for (request, allowed, mode) in [
+            (0, true, Wfi),
+            (1, true, Cta),
+            (2, false, Cta),
+            (2, true, Cilp),
+        ] {
+            let mut image = [0xa5; 0x104];
+            assert_eq!(
+                prepare_cloned_main(&mut image, request, allowed),
+                Some(mode)
+            );
+            for (i, &word) in image.as_chunks::<4>().0.iter().enumerate() {
+                let at = (4 * i) as u64;
+                let expected = match at {
+                    0x84 => mode as u32,
+                    0xd0 | 0xd4 | 0xd8 | 0xdc => 0,
+                    _ => CLONED_CONTEXT_HEADER
+                        .iter()
+                        .find(|&&(offset, _)| offset == at)
+                        .map_or(0xa5a5_a5a5, |&(_, value)| value),
+                };
+                assert_eq!(word, expected.to_le_bytes(), "word {at:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_clone_is_unchanged_even_one_byte_short() {
+        let mut image = [0x5a; 0xfc];
+        for len in 0..image.len() {
+            assert_eq!(prepare_cloned_main(&mut image[..len], 2, true), None);
+            assert_eq!(image, [0x5a; 0xfc]);
+        }
+        assert_eq!(prepare_cloned_main(&mut image, 3, true), None);
+        assert_eq!(image, [0x5a; 0xfc]);
+        assert_eq!(prepare_cloned_main(&mut image, 2, true), Some(Cilp));
+    }
 
     #[test]
     fn header_offsets_match_nvgpu_gp10b() {
