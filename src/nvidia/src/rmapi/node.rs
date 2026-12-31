@@ -7812,22 +7812,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Reads the BIT `'B'` v2 video-capability flags of the VBIOS from PROM during initial GPU
     /// setup for pre-GSP GPUs with NVDEC (`GM107`, `GM200..GM206`, `GP100..GP108`, `GV100`), or
-    /// retries after an earlier PROM read failure. Once a PROM read succeeds (even if the VBIOS
-    /// has no BIT `'B'` v2 token), subsequent calls do not touch PROM; `GM108` and Turing+ GSP-RM
-    /// GPUs never touch PROM. `rd32` reads one BAR0 word of the GPU behind `minor`.
-    pub fn gpu_attach_prom(&mut self, minor: u32, rd32: impl FnMut(u64) -> Option<u32>) {
-        if let Some(facts) = self
+    /// retries after an earlier PROM read failure. GM107 also probes the optional clock
+    /// tables independently of video capabilities. Each successful probe is cached.
+    /// `GM108` and Turing+ GSP-RM GPUs never touch PROM. `rd32` reads a BAR0 word.
+    pub fn gpu_attach_prom(&mut self, minor: u32, mut rd32: impl FnMut(u64) -> Option<u32>) {
+        let Some((facts, clocks)) = self
             .gpus
             .gpu_id_of_minor(minor)
-            .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
-            .filter(|facts| {
-                facts.vbios_nvenc_flags_failed
-                    || (facts.has_nvdec_engine()
-                        && !facts.vbios_nvenc_flags_probed
-                        && facts.vbios_nvenc_flags.is_none())
-            })
+            .and_then(|gpu_id| self.gpus.facts_and_clocks_mut(gpu_id))
+        else {
+            return;
+        };
+        if facts.vbios_nvenc_flags_failed
+            || (facts.has_nvdec_engine()
+                && !facts.vbios_nvenc_flags_probed
+                && facts.vbios_nvenc_flags.is_none())
         {
-            facts.read_vbios_nvenc_flags(rd32);
+            facts.read_vbios_nvenc_flags(&mut rd32);
+        }
+        if facts.is_gm107() && clocks.get().is_none() {
+            clocks.probe(rd32);
         }
     }
 

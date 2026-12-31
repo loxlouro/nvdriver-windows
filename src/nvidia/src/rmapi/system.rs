@@ -68,6 +68,8 @@ pub struct Gpu {
 /// (`nv_linux_devices`) and its probed table.
 pub struct GpuTable {
     gpus: [Option<Gpu>; MAX_GPUS],
+    // Keep the decoded rows out of GpuFacts, which is copied by value.
+    gm107_clocks: [super::gm107_clocks::ClockCache; MAX_GPUS],
     /// Slots of `gpus` in probe order, [`NO_SLOT`] after the last one. The entries
     /// themselves never move: copying them is lowered to memcpy calls, which the kernel
     /// build of this crate cannot link.
@@ -149,6 +151,7 @@ impl GpuTable {
     #[allow(clippy::declare_interior_mutable_const)]
     pub const EMPTY: Self = Self {
         gpus: [None; MAX_GPUS],
+        gm107_clocks: [const { super::gm107_clocks::ClockCache::EMPTY }; MAX_GPUS],
         order: [NO_SLOT; MAX_GPUS],
         short_names: [[0; 64]; MAX_GPUS],
         rusd_poll_dirty: [false; MAX_GPUS],
@@ -184,6 +187,9 @@ impl GpuTable {
     /// Initializes a pool-allocated `GpuTable` in place without placing it on the kernel stack.
     pub fn init_in_place(&mut self) {
         self.gpus = [None; MAX_GPUS];
+        for cache in &mut self.gm107_clocks {
+            cache.reset();
+        }
         self.order = [NO_SLOT; MAX_GPUS];
         self.short_names = [[0; 64]; MAX_GPUS];
         self.rusd_poll_dirty = [false; MAX_GPUS];
@@ -246,6 +252,7 @@ impl GpuTable {
     pub const fn new() -> Self {
         Self {
             gpus: [None; MAX_GPUS],
+            gm107_clocks: [const { super::gm107_clocks::ClockCache::EMPTY }; MAX_GPUS],
             order: [NO_SLOT; MAX_GPUS],
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
@@ -320,6 +327,7 @@ impl GpuTable {
         self.pwr_equations[slot].reset();
         self.pwr_topology[slot].reset();
         self.pwr_policy_tables[slot].reset();
+        self.gm107_clocks[slot].reset();
         self.fan_policies[slot].reset();
         reset_vbios_fan_tests(&mut self.fan_tests[slot]);
         self.fan_tests_ready[slot] = false;
@@ -361,6 +369,7 @@ impl GpuTable {
         self.pwr_equations[slot].reset();
         self.pwr_topology[slot].reset();
         self.pwr_policy_tables[slot].reset();
+        self.gm107_clocks[slot].reset();
         self.fan_policies[slot].reset();
         reset_vbios_fan_tests(&mut self.fan_tests[slot]);
         self.fan_tests_ready[slot] = false;
@@ -673,6 +682,17 @@ impl GpuTable {
             .flatten()
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .and_then(|gpu| gpu.facts.as_ref())
+    }
+    /// Borrow both parts of one slot without retaining pointers across removal or rebind.
+    pub(super) fn facts_and_clocks_mut(
+        &mut self,
+        gpu_id: u32,
+    ) -> Option<(&mut GpuFacts, &mut super::gm107_clocks::ClockCache)> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        Some((
+            self.gpus[slot].as_mut()?.facts.as_mut()?,
+            &mut self.gm107_clocks[slot],
+        ))
     }
     pub fn facts_mut(&mut self, gpu_id: u32) -> Option<&mut GpuFacts> {
         self.gpus
@@ -996,15 +1016,12 @@ impl GpuTable {
     fn slot_of_gpu(&self, gpu_id: u32) -> Option<usize> {
         self.gpus
             .iter()
-            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .position(|entry| entry.as_ref().is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
     }
     pub fn set_facts(&mut self, gpu_id: u32, facts: GpuFacts) -> Result<(), i32> {
-        let gpu = self
-            .gpus
-            .iter_mut()
-            .flatten()
-            .find(|gpu| gpu.card.gpu_id == gpu_id)
-            .ok_or(ENOENT)?;
+        let slot = self.slot_of_gpu(gpu_id).ok_or(ENOENT)?;
+        let gpu = self.gpus[slot].as_mut().ok_or(ENOENT)?;
+        self.gm107_clocks[slot].reset();
         gpu.facts = Some(facts);
         Ok(())
     }

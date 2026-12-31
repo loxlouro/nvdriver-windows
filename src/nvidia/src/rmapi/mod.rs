@@ -76,6 +76,7 @@ pub mod escape_table;
 pub mod event;
 #[cfg(test)]
 mod fuzz_tests;
+pub mod gm107_clocks;
 #[cfg(test)]
 mod gp100_clock_stock_tests;
 pub mod gpu;
@@ -404,6 +405,7 @@ pub struct RmServer {
     vbios_fan_tests_ready: bool,
     vbios_nvdec_caps: Option<[u8; providers::nvdec_caps::TABLE_BYTES]>,
     gm107_rated_khz: Option<u32>,
+    gm107_clocks: gm107_clocks::ClockCache,
     /// Whether this adapter is a mobile GPU (`PDB_PROP_GPU_IS_MOBILE`, `pGpu+0x970 != 0`).
     mobile: bool,
     clients: [RmClient; MAX_CLIENTS],
@@ -469,6 +471,7 @@ impl RmServer {
             vbios_fan_tests_ready: false,
             vbios_nvdec_caps: None,
             gm107_rated_khz: None,
+            gm107_clocks: gm107_clocks::ClockCache::EMPTY,
             mobile: false,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
@@ -528,7 +531,7 @@ impl RmServer {
         nvml_ctrl::reset_vbios_fan_tests(&mut self.vbios_fan_tests);
         self.vbios_fan_tests_ready = false;
         self.vbios_nvdec_caps = None;
-        self.gm107_rated_khz = None;
+        self.reset_gm107_rated_khz();
         self.mobile = false;
     }
 
@@ -962,10 +965,9 @@ impl RmServer {
         }
     }
 
-    /// Decodes GM107 VBIOS Virtual P-state Table 1.0 perf points (`bit 2` = rated TDP) and
-    /// base GPC clock from BAR0 PROM (`0x0030_0000`) during adapter start so `0x2080_a079`
-    /// reports the board's rated TDP and applications-clock limits on GM107.
-    /// Returns `false` and clears cached state for non-GM107 GPUs or any PROM/PRI fault.
+    /// Probe the full GM107 clock tables at adapter start. Keep the legacy rated
+    /// GPCCLK fallback for boards without a usable boost or step table. The return
+    /// value indicates whether a rated TDP clock is available in either form.
     #[inline(never)]
     pub fn probe_gm107_rated_khz(
         &mut self,
@@ -973,7 +975,7 @@ impl RmServer {
         bar0_size: u64,
         mmio: &impl crate::gpu::MmioAccess,
     ) -> bool {
-        self.gm107_rated_khz = None;
+        self.reset_gm107_rated_khz();
         if !Self::is_gm107(boot_id) || bar0_size < crate::gpu::prom_vbios::PROM_MIN_BAR0_BYTES {
             return false;
         }
@@ -982,6 +984,10 @@ impl RmServer {
             let off = u32::try_from(addr).ok()?;
             (end <= bar0_size).then(|| mmio.read32(off))
         };
+        self.gm107_clocks.probe(read_prom);
+        if let Some(table) = self.gm107_clocks.get() {
+            return table.rated_gpc2_khz().is_some();
+        }
         let Some(points) = nvml_ctrl::read_prom_perf_points([0x110, 7], read_prom) else {
             return false;
         };
@@ -998,8 +1004,9 @@ impl RmServer {
         true
     }
 
-    /// Clears any cached GM107 rated-TDP clock without touching BAR0 PROM.
+    /// Withdraw both GM107 reply paths without touching BAR0 PROM.
     pub fn reset_gm107_rated_khz(&mut self) {
+        self.gm107_clocks.reset();
         self.gm107_rated_khz = None;
     }
 
@@ -1020,7 +1027,7 @@ impl RmServer {
         self.vbios_fan_policies.reset();
         self.reset_vbios_fan_tests();
         self.vbios_nvdec_caps = None;
-        self.gm107_rated_khz = None;
+        self.reset_gm107_rated_khz();
         self.mobile = false;
         self.registration.remove();
     }
@@ -2380,13 +2387,18 @@ impl RmServer {
         {
             return nvml_ctrl::pmgr_pwr_equations_info(&self.vbios_pwr_equations, params);
         }
-        if cmd == ctrl_ext4::CMD_CLK_9014 && identity.is_some_and(|id| Self::is_gm107(id.boot_id)) {
-            return maxwell_limits::clock_of_domain(params);
-        }
-        if cmd == ctrl_ext4::CMD_PERF_A079 && identity.is_some_and(|id| Self::is_gm107(id.boot_id))
-        {
-            if let Some(rated_khz) = self.gm107_rated_khz {
-                return maxwell_limits::limits_status(rated_khz, params);
+        if identity.is_some_and(|id| Self::is_gm107(id.boot_id)) {
+            if cmd == ctrl_ext4::CMD_CLK_9014 {
+                return maxwell_limits::clock_of_domain(params);
+            }
+            if let Some(clocks) = self.gm107_clocks.get() {
+                if let Some(reply) = gpu::gm107_clock_table(clocks, cmd, params) {
+                    return reply;
+                }
+            } else if cmd == ctrl_ext4::CMD_PERF_A079
+                && let Some(khz) = self.gm107_rated_khz
+            {
+                return maxwell_limits::limits_status((maxwell_limits::GPCCLK, khz), params);
             }
         }
         if cmd == gpu::CMD_PMGR_PWR_MONITOR_GET_INFO
@@ -10237,7 +10249,7 @@ pub(crate) mod tests {
     fn rm_server_probes_and_serves_gm107_clock_limits_0x20809014_and_0x2080a079() {
         use crate::le::idx::{put_u32, u32 as get_u32};
 
-        struct PromMmio([u8; 0x800]);
+        struct PromMmio([u8; 0x900]);
         impl crate::gpu::MmioAccess for PromMmio {
             fn read32(&self, offset: u32) -> u32 {
                 let Some(off) = offset.checked_sub(0x30_0000).map(|v| v as usize) else {
@@ -10253,7 +10265,7 @@ pub(crate) mod tests {
 
         // GM107 VBIOS PROM with BIT 'P' v2 Virtual P-state Table 1.0 (bit 2 rated TDP = row 0,
         // 2062 MHz GPC2CLK -> 1,031,000 kHz base GPC clock).
-        let mut rom = [0u8; 0x800];
+        let mut rom = [0u8; 0x900];
         rom[0x100..0x10b].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
         rom[0x10b] = 0u8.wrapping_sub(rom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add));
         rom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x40, 0, 0x00, 0x03]);
@@ -10345,6 +10357,63 @@ pub(crate) mod tests {
         assert_eq!(get_u32(&lim_req, 4 + 0x148 + 0x144), 1_031_000);
         assert_eq!(lim_req[4 + 0x148 + 0x13c], 1);
 
+        // WDDM StartDevice calls this same probe. Exercise it through the real
+        // handle checks and dispatch, with no manual GpuFacts setup.
+        let image = gm107_clocks::tests::rom(&gm107_clocks::tests::gtx_750_ti());
+        let full = PromMmio(image.try_into().unwrap());
+        assert!(srv.probe_gm107_rated_khz(gm107.boot_id, 0x40_0000, &full));
+        let mut states = std::vec![0xa5; 14_988];
+        assert_eq!(
+            srv.dispatch_control_params(
+                Some(gm107),
+                c,
+                s,
+                gpu::CMD_PERF_PSTATES_GET_INFO,
+                &mut states
+            ),
+            NvStatus::OK
+        );
+        assert_eq!([0, 4, 8].map(|at| get_u32(&states, at)), [2, 9, 0x20]);
+        let mut domain = [0u8; 520];
+        put_u32(&mut domain, 4, 1);
+        put_u32(&mut domain, 8, 1);
+        assert_eq!(
+            srv.dispatch_control_params(
+                Some(gm107),
+                c,
+                s,
+                gpu::CMD_CLK_GET_PUBLIC_DOMAIN_INFO,
+                &mut domain
+            ),
+            NvStatus::OK
+        );
+        assert_eq!((get_u32(&domain, 12), get_u32(&domain, 20)), (0x1000, 50));
+        assert_eq!(
+            srv.dispatch_control_params(Some(gm107), c, s, ctrl_ext4::CMD_PERF_A079, &mut lim_req),
+            NvStatus::OK
+        );
+        let app = 4 + 0x148;
+        assert_eq!(
+            (get_u32(&lim_req, app + 0x10), get_u32(&lim_req, app + 0xc)),
+            (0x1000, 2_039_000)
+        );
+
+        // Corrupt the step table after a successful probe. The earlier table
+        // must be withdrawn even if the independent single-clock probe succeeds.
+        let mut broken = PromMmio(full.0);
+        broken.0[0x600] = 0xff;
+        let _ = srv.probe_gm107_rated_khz(gm107.boot_id, 0x40_0000, &broken);
+        assert!(srv.gm107_clocks.get().is_none());
+        assert!(srv.probe_gm107_rated_khz(gm107.boot_id, 0x40_0000, &mmio));
+        assert_eq!(
+            srv.dispatch_control_params(Some(gm107), c, s, ctrl_ext4::CMD_PERF_A079, &mut lim_req),
+            NvStatus::OK
+        );
+        assert_eq!(
+            (get_u32(&lim_req, app + 0x10), get_u32(&lim_req, app + 0xc)),
+            (1, 1_031_000)
+        );
+
         // Missing rated TDP perf point (bit 2 clear: VPSTATE v1.0 byte 15 = 0xff) fails closed.
         hdr[15] = 0xff;
         let mut rom_no_rated = rom;
@@ -10357,7 +10426,9 @@ pub(crate) mod tests {
 
         // Re-probe and verify unregister_gpu clears cached GM107 rated clock.
         assert!(srv.probe_gm107_rated_khz(gm107.boot_id, 0x40_0000, &mmio));
+        assert!(srv.probe_gm107_rated_khz(gm107.boot_id, 0x40_0000, &full));
         srv.unregister_gpu();
+        assert!(srv.gm107_clocks.get().is_none());
         assert_eq!(
             srv.dispatch_control_params(Some(gm107), c, s, ctrl_ext4::CMD_PERF_A079, &mut lim_req),
             NvStatus::NOT_SUPPORTED
