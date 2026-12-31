@@ -45398,6 +45398,50 @@ fn tesla_p4_nafll_devices_control_matches_stock_0x208090b2() {
 }
 
 #[test]
+fn freq_controllers_sparse_rows_match_info_and_control() {
+    use super::nvml_ctrl::{
+        clk_freq_controllers_control_tesla as control, clk_freq_controllers_info_tesla as info,
+        VbiosTeslaClocks,
+    };
+    use crate::le::idx::{put_u32, u32 as read};
+    let mut clocks = VbiosTeslaClocks::EMPTY;
+    clocks.freq_ctrl_count = u8::MAX;
+    for row in &mut clocks.freq_controllers {
+        row[0] = 32; // Outside the E32 slot mask.
+    }
+    // Row 1 targets a disabled GPC and row 2 has an invalid clock domain.
+    // Both name a slot also used by a valid controller.
+    for (i, slot, domain, id) in [
+        (0, 31, 0, 3),
+        (1, 31, 0, 4),
+        (2, 31, 255, 3),
+        (31, 5, 0, 12),
+    ] {
+        let row = &mut clocks.freq_controllers[i];
+        row[..3].copy_from_slice(&[slot, domain, id]);
+        row[8] = 0x40 + i as u8;
+    }
+    let gpcs = 1 | (1 << 6);
+    let mut desc = std::vec![0xa5; 6292];
+    assert_eq!(info(&clocks, gpcs, &mut desc), status::OK);
+    assert_eq!(read(&desc, 4), (1 << 31) | (1 << 5));
+    assert_eq!(desc[0x14 + 31 * 0xc4 + 8], 0x40);
+    assert_eq!(desc[0x14 + 5 * 0xc4 + 8], 0x5f);
+    let mut buf = std::vec![0xa5; 5520];
+    put_u32(&mut buf, 4, 1 << 31);
+    assert_eq!(control(&clocks, gpcs, &mut buf), status::OK);
+    assert_eq!(buf[0x10 + 31 * 0xac + 12], 0x40);
+    assert!(buf[0x10..0x10 + 31 * 0xac].iter().all(|&v| v == 0xa5));
+    // Masking off the second GPC must remove slot 5 from both commands.
+    assert_eq!(info(&clocks, 1, &mut desc), status::OK);
+    assert_eq!(read(&desc, 4), 1 << 31);
+    put_u32(&mut buf, 4, 1 << 5);
+    let before = buf.clone();
+    assert_eq!(control(&clocks, 1, &mut buf), status::INVALID_DATA);
+    assert_eq!(buf, before);
+}
+
+#[test]
 fn tesla_p4_freq_controllers_control_matches_stock_0x20809027() {
     use super::nvml_ctrl::clk_freq_controllers_control_tesla as fc_ctrl;
     use crate::le::idx::{put_u16, put_u32};

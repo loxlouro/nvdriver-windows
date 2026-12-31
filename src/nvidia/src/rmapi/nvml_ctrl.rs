@@ -8483,14 +8483,31 @@ fn freq_ctrl_active(c: &[u8; 46], gpc_mask: u32) -> bool {
         && clk_gpc_bit(c[2], 12).is_none_or(|b| (gpc_mask >> b) & 1 != 0)
 }
 
-fn freq_ctrl_entries_and_mask(clocks: &VbiosTeslaClocks, gpc_mask: u32) -> (&[[u8; 46]], u32) {
+/// Compute eligibility once for both the exported slot mask and the row iterator.
+/// VBIOS rows can be sparse or out of slot order, so track row positions separately.
+fn freq_ctrl_entries_and_mask(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+) -> (impl Iterator<Item = &[u8; 46]>, u32) {
+    const { assert!(MAX_FREQ_CONTROLLERS <= u32::BITS as usize) };
     let entries =
         &clocks.freq_controllers[..usize::from(clocks.freq_ctrl_count).min(MAX_FREQ_CONTROLLERS)];
-    let mut obj_mask = 0u32;
-    for c in entries.iter().filter(|c| freq_ctrl_active(c, gpc_mask)) {
-        obj_mask |= 1u32 << u32::from(c[0]);
+    let (mut rows, mut obj_mask) = (0u32, 0u32);
+    for (i, c) in entries.iter().enumerate() {
+        if freq_ctrl_active(c, gpc_mask) {
+            rows |= 1 << i;
+            obj_mask |= 1 << c[0];
+        }
     }
-    (entries, obj_mask)
+    let active = core::iter::from_fn(move || {
+        if rows == 0 {
+            return None;
+        }
+        let row = rows.trailing_zeros() as usize;
+        rows &= rows - 1;
+        Some(&entries[row])
+    });
+    (active, obj_mask)
 }
 
 /// `0x20809025` (`NV2080_CTRL_CMD_CLK_CLK_FREQ_CONTROLLERS_GET_INFO`, 6292 B) on Tesla P4/P40
@@ -8514,7 +8531,7 @@ pub fn clk_freq_controllers_info_tesla(
     (params[0], params[0x10], params[0x11]) = (0xff, 0, clocks.freq_ctrl_continuous);
     put(params, 0x04, obj_mask);
     put(params, 0x0c, u32::from(clocks.freq_ctrl_sampling_ms));
-    for c in entries.iter().filter(|c| freq_ctrl_active(c, gpc_mask)) {
+    for c in entries {
         let at = 0x14 + usize::from(c[0]) * 0xc4;
         (params[at], params[at + 1]) = (1, 1);
         crate::le::idx::copy(&mut params[at + 2..at + 38], &c[2..38]);
@@ -8635,10 +8652,7 @@ pub fn clk_freq_controllers_control_tesla(
     if caller_mask & !obj_mask != 0 {
         return status::INVALID_DATA;
     }
-    for c in entries
-        .iter()
-        .filter(|c| freq_ctrl_active(c, gpc_mask) && (caller_mask >> u32::from(c[0])) & 1 != 0)
-    {
+    for c in entries.filter(|c| (caller_mask >> c[0]) & 1 != 0) {
         let at = 0x10 + usize::from(c[0]) * 0xac;
         (params[at], params[at + 1], params[at + 2]) = (1, 1, 0);
         crate::le::idx::copy(&mut params[at + 0x04..at + 0x0c], &c[38..46]);
