@@ -8566,6 +8566,11 @@ pub fn perf_vfe_vars_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8])
     if params.len() < 0x2008 {
         return status::INVALID_PARAM_STRUCT;
     }
+    // E255 has 32 mask bytes but no storage for slot 255. Reject that bit
+    // before writing anything, even if a cached mask also contains it.
+    if params[4 + MAX_VFE_VARS / 8] & (1 << (MAX_VFE_VARS % 8)) != 0 {
+        return status::INVALID_ARGUMENT;
+    }
     for b in 0..32usize {
         if (params[4 + b] & !clocks.vfe_var_mask[b]) != 0 {
             return status::INVALID_ARGUMENT;
@@ -8573,15 +8578,10 @@ pub fn perf_vfe_vars_control_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8])
     }
     params[0] = 0xff;
     for b in 0..32usize {
-        let req_b = params[4 + b];
-        if req_b == 0 {
-            continue;
-        }
-        for bit in 0..8usize {
-            let idx = b * 8 + bit;
-            if (req_b & (1u8 << bit)) == 0 || idx >= MAX_VFE_VARS {
-                continue;
-            }
+        let mut requested = params[4 + b];
+        while requested != 0 {
+            let idx = b * 8 + requested.trailing_zeros() as usize;
+            requested &= requested - 1;
             let at = 0x28 + idx * 0x20;
             let row = &clocks.vfe_vars[idx];
             let rm_type = row[0];

@@ -45819,6 +45819,42 @@ fn tesla_p4_adc_devices_control_matches_stock_0x208090a2() {
 }
 
 #[test]
+fn vfe_control_sparse_mask_ends_at_slot_254() {
+    use super::nvml_ctrl::{perf_vfe_vars_control_tesla, VbiosTeslaClocks};
+    let mut clocks = VbiosTeslaClocks::EMPTY;
+    let mut buf = std::vec![0xa5; 0x2008];
+    buf[4..36].fill(0);
+    let slots = [0usize, 7, 8, 63, 128, 253, 254];
+    for slot in slots {
+        buf[4 + slot / 8] |= 1 << (slot % 8);
+        clocks.vfe_vars[slot][0] = 2;
+        clocks.vfe_vars[slot][1..9].fill(slot as u8);
+    }
+    clocks.vfe_var_mask.copy_from_slice(&buf[4..36]);
+    clocks.vfe_polling_period_ms = 17;
+    // A corrupt high bit cannot turn the padding bit into a valid variable.
+    clocks.vfe_var_mask[31] |= 0x80;
+    buf[35] |= 0x80;
+    let before = buf.clone();
+    assert_eq!(
+        perf_vfe_vars_control_tesla(&clocks, &mut buf),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(buf, before);
+    buf[35] &= 0x7f;
+    let mut expected = buf.clone();
+    expected[0] = 0xff;
+    expected[0x26] = 17;
+    for slot in slots {
+        let off = 0x28 + slot * 0x20;
+        expected[off..off + 2].fill(2);
+        expected[off + 4..off + 12].fill(slot as u8);
+    }
+    assert_eq!(perf_vfe_vars_control_tesla(&clocks, &mut buf), status::OK);
+    assert_eq!(buf, expected);
+}
+
+#[test]
 fn tesla_p4_and_p40_vfe_vars_control_from_vbios() {
     use super::nvml_ctrl::{
         perf_vfe_vars_control_tesla, read_prom_vbios_tesla_clocks, VbiosTeslaClocks,
