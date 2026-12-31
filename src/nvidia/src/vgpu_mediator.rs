@@ -1190,11 +1190,6 @@ const fn frame_len_valid(len: usize, msg_buf_bytes: usize) -> bool {
     len >= RPC_HEADER_BYTES && len <= msg_buf_bytes && len <= VGPU_MAX_RPC_FRAME_BYTES
 }
 
-/// A FREE frame carries its parameters; trailing bytes past them are allowed, as the dispatcher allows them.
-const fn free_frame_valid(len: usize, msg_buf_bytes: usize) -> bool {
-    frame_len_valid(len, msg_buf_bytes) && len - RPC_HEADER_BYTES >= FREE_PARAMS_BYTES
-}
-
 /// Whether `function` is a recognized vGPU RPC function handled by `dispatch_vrpc`.
 const fn is_known_rpc_function(function: u32) -> bool {
     matches!(
@@ -2589,12 +2584,13 @@ impl VgpuSession {
     /// A FREE arriving behind a saved reply whose control publication the PF still holds.
     fn free_behind_pending_publication<B: VgpuHostBackend>(
         &self,
-        hdr: &[u8],
+        hdr: Option<RpcHeader>,
         msg_buf_bytes: usize,
         backend: &B,
     ) -> Option<(RpcHeader, usize)> {
-        let free = RpcHeader::decode(hdr).ok().filter(|h| {
-            h.function == vgpu_func::FREE && free_frame_valid(h.length as usize, msg_buf_bytes)
+        let free = hdr.filter(|h| {
+            h.function == vgpu_func::FREE
+                && request_frame_valid(h.function, h.length as usize, msg_buf_bytes)
         })?;
         let continuation = self.large_rpc_active.then_some(self.large_rpc_frame);
         let frame = self
@@ -2746,12 +2742,9 @@ impl VgpuSession {
         {
             return Ok(None);
         }
-        if h.function == vgpu_func::FREE {
-            return Ok(free_frame_valid(h.length as usize, msg_buf_bytes).then_some(true));
-        }
         if matches!(
             h.function,
-            vgpu_func::SET_PAGE_DIRECTORY | vgpu_func::UNSET_PAGE_DIRECTORY
+            vgpu_func::FREE | vgpu_func::SET_PAGE_DIRECTORY | vgpu_func::UNSET_PAGE_DIRECTORY
         ) {
             return Ok(Some(true));
         }
@@ -2903,8 +2896,9 @@ impl VgpuSession {
             0,
             &mut hdr_bytes,
         )?;
+        let decoded_hdr = RpcHeader::decode(&hdr_bytes).ok();
         if let Some((free, frame)) =
-            self.free_behind_pending_publication(&hdr_bytes, msg_buf_bytes, backend)
+            self.free_behind_pending_publication(decoded_hdr, msg_buf_bytes, backend)
         {
             return self.free_behind_saved_reply(
                 free,
@@ -2918,7 +2912,6 @@ impl VgpuSession {
                 backend,
             );
         }
-        let decoded_hdr = RpcHeader::decode(&hdr_bytes).ok();
         let continuing = decoded_hdr.is_some_and(|h| h.function == vgpu_func::CONTINUATION_RECORD);
         self.stage_beside_owed_replies(
             request_id,
@@ -6686,10 +6679,6 @@ mod tests {
         assert!(frame_len_valid(RPC_HEADER_BYTES, buf) && frame_len_valid(buf, buf));
         assert!(frame_len_valid(max, max * 2) && !frame_len_valid(max + 1, max * 2));
 
-        let min_free = RPC_HEADER_BYTES + FREE_PARAMS_BYTES;
-        assert!(!free_frame_valid(min_free - 1, buf) && !free_frame_valid(buf + 1, buf));
-        assert!(free_frame_valid(min_free, buf) && free_frame_valid(min_free + 64, buf));
-
         for f in [
             vf::NOP,
             vf::FREE,
@@ -6924,6 +6913,18 @@ mod tests {
                 && !session.large_rpc_active
                 && session.replies.find(91).is_some()
         );
+        // A truncated FREE must neither run the backend nor settle the saved control.
+        // Make even a failed attempt at completion observable via the publication latch.
+        b.clear_on_err = true;
+        let mut short_free = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES - 1];
+        RpcHeader::request(vgpu_func::FREE, (FREE_PARAMS_BYTES - 1) as u32, 8, 1)
+            .encode(&mut short_free[..RPC_HEADER_BYTES])
+            .unwrap();
+        assert_eq!(send(&mut session, &mut b, 92, &short_free), Err(-16));
+        assert_eq!(b.inner.free_count, 0);
+        assert!(b.pub_pending && session.replies.find(91).is_some());
+        assert!(session.replies.find(92).is_none());
+        b.clear_on_err = false;
         // FREE bypasses the fenced publication while `91` stays owed, clearing the latch and
         // latching `retired_invalid`; retrying `91` then rewrites the saved reply to INVALID_ADDRESS.
         let mut free_f = [0u8; RPC_HEADER_BYTES + FREE_PARAMS_BYTES];
