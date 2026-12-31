@@ -3,7 +3,7 @@
 ## Target OS & WDDM Levels
 
 - **Primary test target:** Windows 11 24H2/25H2+ x64 (Build `26100` / `26300`), WDDM 3.2 (`FeatureScore = CF`).
-- **Minimum supported target:** Windows 10 x64 (WDDM 2.7+), AMD64 (`x86_64-pc-windows-msvc`).
+- **Minimum supported target:** Windows 10 x64 version 2004 or later (build 19041+, WDDM 2.7+), AMD64 (`x86_64-pc-windows-msvc`).
 
 ## Pure-Rust `.sys` Build Without C/C++
 
@@ -26,6 +26,7 @@
 `kernel-wddm/build.rs` checks for WDK kernel libraries in `C:\Program Files (x86)\Windows Kits\10\Lib\<ver>\km\x64\`:
 - **When WDK is installed:** links against WDK `ntoskrnl.lib`, `hal.lib` (and optionally `displib.lib` when enabled via feature `wdk-displib`).
 - **When only Windows SDK + LLVM/MSVC are installed (current bootstrap host):** automatically generates clean import libraries (`ntoskrnl.lib`, `hal.lib`) from `kernel-wddm/defs/*.def` using `llvm-dlltool` (or MSVC `lib.exe`) into `OUT_DIR`.
+- **Every name in `defs/*.def` needs a row in `defs/import-floor.csv`.** `min_build` is the lowest Windows build whose export table was checked for that name, or the minimum on its Microsoft Learn page. Never copy it from another row: the PE gate compares it with the INF's OS floor and cannot tell a guess from a checked value.
 
 ## Test-Signing & VM Bring-Up
 
