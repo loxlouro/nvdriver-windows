@@ -21713,6 +21713,43 @@ pub(crate) mod tests {
             }
             assert_eq!(rd32(&out, 0x217c), 0x7fff_ffff);
         }
+        // A re-probe may fail after some limits, DOMGRP fields or relationships
+        // are already decoded. Neither command may serve partial or stale data.
+        for off in [15 + 3 * 4, 31 + 26, 31 + 34, 359 + 8] {
+            let fault = 0x30_0200 + (off & !3u64);
+            for pri in [false, true] {
+                cp.copy_from(&tbl);
+                let mut read = try_prom_reader(&rom_m10);
+                let mut seen = false;
+                let ok = try_read_prom_vbios_pwr_policy_table_into(
+                    |addr| {
+                        assert!(!seen, "PROM access after fault at {fault:#x}");
+                        if addr == fault {
+                            seen = true;
+                            return pri.then_some(0xbadf_1100);
+                        }
+                        read(addr)
+                    },
+                    pri,
+                    &mut cp,
+                );
+                assert!(seen && !ok, "fault at {fault:#x}, pri={pri}");
+                assert_eq!(cp, VbiosPwrPolicyTable::EMPTY);
+                out.fill(0xa5);
+                assert_eq!(call(&cp, false, &mut out), status::NOT_SUPPORTED);
+                assert!(out.iter().all(|&b| b == 0xa5));
+                let mut idx = [0xa5; LEN_PMGR_PWR_POLICY_IDX_INFO_GET];
+                idx[0] = 1; // Maps to the valid TOTAL_GPU slot 2 before the fault.
+                let before = idx;
+                assert_eq!(
+                    pmgr_pwr_policy_idx_info_with_vbios(&cp, &mut idx),
+                    status::NOT_SUPPORTED
+                );
+                assert_eq!(idx, before);
+                assert!(parse(&rom_m10, &mut cp));
+                assert_eq!(cp, tbl);
+            }
+        }
         // Short 22-byte DOMGRP entry (`hsz = 7`, `policy_idxs[3] = 0xff`, class 2, `p1 = 0x0103`)
         // byte-swaps `p1` (`0x0301`) without reading past `esz = 22`, and keeps unbound `0xff`
         // extPower indices with zero limits.
