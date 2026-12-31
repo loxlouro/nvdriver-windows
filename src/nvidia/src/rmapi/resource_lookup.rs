@@ -73,6 +73,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn public_lookups_stay_in_their_own_abi() {
+        use crate::rmapi::abi::{resource_in, tables, Abi};
+        let gmc = tables(Abi::Gmc).resources;
+        for desc in RESOURCES.iter().chain(gmc) {
+            let class = desc.class;
+            let first = |entries: &'static [ResourceDescriptor]| {
+                entries
+                    .iter()
+                    .find(|r| r.class == class)
+                    .map(core::ptr::from_ref)
+            };
+            let expected = first(&RESOURCES);
+            assert_eq!(
+                crate::resources::lookup(class).map(core::ptr::from_ref),
+                expected
+            );
+            assert_eq!(
+                resource_in(Abi::R580, class).map(core::ptr::from_ref),
+                expected
+            );
+            assert_eq!(
+                resource_in(Abi::Gmc, class).map(core::ptr::from_ref),
+                first(gmc)
+            );
+        }
+    }
+
+    #[test]
     fn first_by_class_matches_linear_first_entry_for_all_resources() {
         const {
             assert!(
